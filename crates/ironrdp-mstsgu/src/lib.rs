@@ -42,15 +42,20 @@ pub struct GwConnectTarget {
     pub gw_pass: String,
 
     pub server: String,
+    /// Shellden: the desktop's port (upstream always asked for 3389).
+    pub server_port: u16,
 }
 
-type Error = ironrdp_error::Error<GwErrorKind>;
+// Shellden: public, so callers can read the kind.
+pub type Error = ironrdp_error::Error<GwErrorKind>;
 
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum GwErrorKind {
     InvalidGwTarget,
     Connect,
+    /// Shellden: the gateway refused the user or password (HTTP 401).
+    Unauthorized,
     PacketEof,
     UnsupportedFeature,
     Custom,
@@ -79,6 +84,7 @@ impl Display for GwErrorKind {
         let x = match self {
             GwErrorKind::InvalidGwTarget => "invalid GW Target",
             GwErrorKind::Connect => "connection error",
+            GwErrorKind::Unauthorized => "unauthorized",
             GwErrorKind::PacketEof => "PacketEOF",
             GwErrorKind::UnsupportedFeature => "unsupported feature",
             GwErrorKind::Custom => "custom",
@@ -111,11 +117,18 @@ impl Drop for GwClient {
     }
 }
 
+/// Shellden: the gateway's TLS connection before any credential goes,
+/// with its certificate, so the caller can pin it first.
+pub struct GwTls {
+    stream: TlsStream<TcpStream>,
+    pub client_addr: core::net::SocketAddr,
+    /// The gateway certificate's public key (what callers pin).
+    pub public_key: Vec<u8>,
+}
+
 impl GwClient {
-    pub async fn connect(
-        target: &GwConnectTarget,
-        client_name: &str,
-    ) -> Result<(GwClient, core::net::SocketAddr), Error> {
+    /// Shellden: TCP and TLS to the gateway; nothing is sent yet.
+    pub async fn tls(target: &GwConnectTarget) -> Result<GwTls, Error> {
         let gw_host = target
             .gw_endpoint
             .split(":")
@@ -129,9 +142,33 @@ impl GwClient {
             .local_addr()
             .map_err(|e| custom_err!("get socket local address", e))?;
 
-        let (stream, _) = ironrdp_tls::upgrade(stream, gw_host)
+        let (stream, certificate) = ironrdp_tls::upgrade(stream, gw_host)
             .await
             .map_err(|e| custom_err!("TLS connect", e))?;
+        let public_key = ironrdp_tls::extract_tls_server_public_key(&certificate)
+            .ok_or_else(|| Error::new("TLS connect", GwErrorKind::Connect))?
+            .to_owned();
+        Ok(GwTls {
+            stream,
+            client_addr,
+            public_key,
+        })
+    }
+
+    /// Shellden: authenticates over `tls` and opens the channel.
+    pub async fn connect(
+        target: &GwConnectTarget,
+        client_name: &str,
+        tls: GwTls,
+    ) -> Result<(GwClient, core::net::SocketAddr), Error> {
+        let gw_host = target
+            .gw_endpoint
+            .split(":")
+            .nth(0)
+            .ok_or_else(|| Error::new("Connect", GwErrorKind::InvalidGwTarget))?;
+        let GwTls {
+            stream, client_addr, ..
+        } = tls;
 
         let auth_val: String = STANDARD.encode(format!("{}:{}", target.gw_user, target.gw_pass));
         let req = http::Request::builder()
@@ -165,6 +202,9 @@ impl GwClient {
             .await
             .map_err(|e| custom_err!("WS Upgrade Send error", e))?;
 
+        if resp.status() == http::StatusCode::UNAUTHORIZED {
+            return Err(Error::new("WS Upgrade", GwErrorKind::Unauthorized));
+        }
         if resp.status() != http::StatusCode::SWITCHING_PROTOCOLS {
             return Err(Error::new("WS Upgrade", GwErrorKind::Connect));
         }
@@ -364,7 +404,7 @@ impl GwConn {
     async fn channel(&mut self) -> Result<ChannelResp, Error> {
         let req = ChannelPkt {
             resources: vec![self.target.server.clone()],
-            port: 3389,
+            port: self.target.server_port,
             protocol: 3,
         };
         self.send_packet(&req).await?;
@@ -397,8 +437,11 @@ impl AsyncRead for GwClient {
         }
 
         // Get new bufs
-        if let Poll::Ready(Some(new_buf)) = self.rx.poll_recv(cx) {
-            self.rx_bufs.push(new_buf);
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(new_buf)) => self.rx_bufs.push(new_buf),
+            // Shellden: the tunnel closed; what is queued is read first.
+            Poll::Ready(None) if self.rx_bufs.is_empty() => return Poll::Ready(Ok(())),
+            _ => {}
         }
 
         // Read from all queued bufs
