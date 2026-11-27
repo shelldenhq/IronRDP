@@ -1032,6 +1032,7 @@ impl DeviceAnnounceHeader {
 
     fn new_drive(device_id: u32, name: String) -> Self {
         // The spec says Unicode but empirically this wants null terminated UTF-8.
+        let preferred_dos_name = PreferredDosName::for_drive(&name);
         let mut device_data = name.into_bytes();
         device_data.push(0u8);
 
@@ -1044,7 +1045,8 @@ impl DeviceAnnounceHeader {
             // is ignored."
             //
             // Since we do support DRIVE_CAPABILITY_VERSION_02, we'll put the full name in the DeviceData field.
-            preferred_dos_name: PreferredDosName("ignored".to_owned()),
+            // xrdp names the drive after PreferredDosName only, so it carries the name too.
+            preferred_dos_name,
             device_data,
         }
     }
@@ -1208,6 +1210,17 @@ impl DeviceAnnounceHeader {
 struct PreferredDosName(String);
 
 impl PreferredDosName {
+    /// ASCII letters, digits, `-` and `_` of a drive name (others become
+    /// `_`), cut to the field's 7 characters.
+    fn for_drive(name: &str) -> Self {
+        let dos: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .take(7)
+            .collect();
+        Self(if dos.is_empty() { "drive".to_owned() } else { dos })
+    }
+
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         write_string_to_cursor(dst, &self.format(), CharacterSet::Ansi, false)
     }
