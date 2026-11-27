@@ -191,6 +191,8 @@ impl Processor {
         for update in bitmap_update.rectangles {
             trace!("{update:?}");
             buf.clear();
+            let src_width = usize::from(update.width);
+            let rect_width = usize::from(update.rectangle.width());
 
             // Bitmap data is either compressed or uncompressed, depending
             // on whether the BITMAP_COMPRESSION flag is present in the
@@ -211,7 +213,10 @@ impl Processor {
                         usize::from(update.width),
                         usize::from(update.height),
                     ) {
-                        Ok(()) => image.apply_rgb24(&buf, &update.rectangle, true)?,
+                        Ok(()) => {
+                            let packed = crop_columns(&buf, src_width, rect_width, 3);
+                            image.apply_rgb24(packed.as_deref().unwrap_or(&buf), &update.rectangle, true)?
+                        }
                         Err(err) => {
                             warn!("Invalid RDP6_BITMAP_STREAM: {err}");
                             update.rectangle.clone()
@@ -223,18 +228,26 @@ impl Processor {
                     // 2.2.9.1.1.3.1.2.4).
                     debug!(bpp = update.bits_per_pixel, "Non-32 bpp compressed RLE_BITMAP_STREAM",);
 
-                    match ironrdp_graphics::rle::decompress(
+                    let decoded = ironrdp_graphics::rle::decompress(
                         update.bitmap_data,
                         &mut buf,
                         usize::from(update.width),
                         usize::from(update.height),
                         usize::from(update.bits_per_pixel),
-                    ) {
-                        Ok(RlePixelFormat::Rgb16) => image.apply_rgb16_bitmap(&buf, &update.rectangle)?,
-                        Ok(RlePixelFormat::Rgb15) => image.apply_rgb15_bitmap(&buf, &update.rectangle)?,
-                        Ok(RlePixelFormat::Rgb24) => image.apply_bgr24_bitmap(&buf, &update.rectangle)?,
+                    );
+                    let bytes_per_pixel = match decoded {
+                        Ok(RlePixelFormat::Rgb24) => 3,
+                        Ok(RlePixelFormat::Rgb8) => 1,
+                        _ => 2,
+                    };
+                    let packed = crop_columns(&buf, src_width, rect_width, bytes_per_pixel);
+                    let buf = packed.as_deref().unwrap_or(&buf);
+                    match decoded {
+                        Ok(RlePixelFormat::Rgb16) => image.apply_rgb16_bitmap(buf, &update.rectangle)?,
+                        Ok(RlePixelFormat::Rgb15) => image.apply_rgb15_bitmap(buf, &update.rectangle)?,
+                        Ok(RlePixelFormat::Rgb24) => image.apply_bgr24_bitmap(buf, &update.rectangle)?,
                         Ok(RlePixelFormat::Rgb8) => {
-                            image.apply_rgb8_with_palette(&buf, &update.rectangle, self.palette.colors())?
+                            image.apply_rgb8_with_palette(buf, &update.rectangle, self.palette.colors())?
                         }
 
                         Err(e) => {
@@ -256,12 +269,13 @@ impl Processor {
                 let row_bytes = width * bytes_per_pixel;
                 let padded_row_bytes = (row_bytes + 3) & !3;
 
-                if padded_row_bytes != row_bytes {
-                    // Strip per-row padding before passing to the bitmap apply functions,
-                    // which expect tightly packed pixel data.
+                if padded_row_bytes != row_bytes || src_width > rect_width {
+                    // Strip per-row padding and the columns past the destination
+                    // rectangle: the apply functions expect tightly packed pixels.
+                    let keep = rect_width.min(width) * bytes_per_pixel;
                     buf.clear();
                     for row in update.bitmap_data.chunks(padded_row_bytes) {
-                        let end = row_bytes.min(row.len());
+                        let end = keep.min(row.len());
                         buf.extend_from_slice(&row[..end]);
                     }
 
@@ -709,5 +723,35 @@ impl FrameMarkerProcessor {
                 Ok(())
             }
         }
+    }
+}
+
+/// Bitmaps arrive `src_width` pixels per row (servers pad the width to a
+/// multiple of 4) while the destination rectangle can be narrower; the
+/// apply functions read rows of the rectangle's width, so the extra
+/// columns are dropped first (otherwise every row shifts: a sheared image).
+fn crop_columns(data: &[u8], src_width: usize, rect_width: usize, bytes_per_pixel: usize) -> Option<Vec<u8>> {
+    if src_width <= rect_width || bytes_per_pixel == 0 {
+        return None;
+    }
+    let keep = rect_width * bytes_per_pixel;
+    Some(
+        data.chunks_exact(src_width * bytes_per_pixel)
+            .flat_map(|row| &row[..keep])
+            .copied()
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod crop_tests {
+    use super::crop_columns;
+
+    #[test]
+    fn drops_the_padding_columns_of_every_row() {
+        // 3 pixels per source row (1 byte each), destination 2 wide.
+        let data = [1, 2, 9, 3, 4, 9];
+        assert_eq!(crop_columns(&data, 3, 2, 1), Some(vec![1, 2, 3, 4]));
+        assert_eq!(crop_columns(&data, 2, 2, 1), None);
     }
 }
