@@ -86,23 +86,32 @@ impl Decompressor {
         let mut bits = BitSlice::from_slice(encoded_data);
 
         // The value of the last byte indicates the number of unused bits in the final byte
-        bits = &bits
-            [..8 * (encoded_data.len() - 1) - usize::from(*encoded_data.last().expect("encoded_data is not empty"))];
+        // Shellden patch: a count beyond the data is an error, not a panic.
+        let unused = usize::from(*encoded_data.last().expect("encoded_data is not empty"));
+        let used = (8 * (encoded_data.len() - 1))
+            .checked_sub(unused)
+            .ok_or(ZgfxError::TokenBitsNotFound)?;
+        bits = &bits[..used];
         let mut bits = Bits::new(bits);
         let mut bytes_written = 0;
 
         while !bits.is_empty() {
+            // Shellden patch: segments never inflate past 65535 bytes (MS-RDPEGFX
+            // 2.2.5.1); a stream that claims more is hostile.
+            if bytes_written > MAX_SEGMENT_SIZE {
+                return Err(ZgfxError::TokenBitsNotFound);
+            }
             let token = TOKEN_TABLE
                 .iter()
-                .find(|token| token.prefix == bits[..token.prefix.len()])
+                .find(|token| bits.len() >= token.prefix.len() && token.prefix == bits[..token.prefix.len()])
                 .ok_or(ZgfxError::TokenBitsNotFound)?;
-            let _prefix = bits.split_to(token.prefix.len());
+            let _prefix = take(&mut bits, token.prefix.len())?;
 
             match token.ty {
                 TokenType::NullLiteral => {
                     // The prefix value is encoded with a "0" prefix,
                     // then read 8 bits containing the byte to output.
-                    let value = bits.split_to(8).load_be::<u8>();
+                    let value = take(&mut bits, 8)?.load_be::<u8>();
 
                     self.history.write_u8(value)?;
                     output.push(value);
@@ -130,6 +139,18 @@ impl Decompressor {
     }
 }
 
+/// Shellden patch: the largest a segment inflates to (MS-RDPEGFX 2.2.5.1).
+const MAX_SEGMENT_SIZE: usize = 65_535;
+
+/// Shellden patch: `at` bits off the front, or an error when fewer remain
+/// (`Bits::split_to` panics then).
+fn take<'a>(bits: &mut Bits<'a>, at: usize) -> Result<&'a BitSlice<u8, Msb0>, ZgfxError> {
+    if bits.len() < at {
+        return Err(ZgfxError::TokenBitsNotFound);
+    }
+    Ok(bits.split_to(at))
+}
+
 impl Default for Decompressor {
     fn default() -> Self {
         Self::new()
@@ -146,11 +167,11 @@ fn handle_match(
     // Each token has been assigned a different base distance
     // and number of additional value bits to be added to compute the full distance.
 
-    let distance = usize::try_from(distance_base + bits.split_to(distance_value_size).load_be::<u32>())
+    let distance = usize::try_from(distance_base + take(bits, distance_value_size)?.load_be::<u32>())
         .map_err(|_| ZgfxError::InvalidIntegralConversion("token's full distance"))?;
 
     if distance == 0 {
-        read_unencoded_bytes(bits, history, output).map_err(ZgfxError::from)
+        read_unencoded_bytes(bits, history, output)
     } else {
         read_encoded_bytes(bits, distance, history, output)
     }
@@ -160,18 +181,18 @@ fn read_unencoded_bytes(
     bits: &mut Bits<'_>,
     history: &mut FixedCircularBuffer,
     output: &mut Vec<u8>,
-) -> io::Result<usize> {
+) -> Result<usize, ZgfxError> {
     // A match distance of zero is a special case,
     // which indicates that an unencoded run of bytes follows.
     // The count of bytes is encoded as a 15-bit value
-    let length = bits.split_to(15).load_be::<usize>();
+    let length = take(bits, 15)?.load_be::<usize>();
 
     if bits.remaining_bits_of_last_byte() > 0 {
         let pad_to_byte_boundary = 8 - bits.remaining_bits_of_last_byte();
-        bits.split_to(pad_to_byte_boundary);
+        take(bits, pad_to_byte_boundary)?;
     }
 
-    let unencoded_bits = bits.split_to(length * 8);
+    let unencoded_bits = take(bits, length * 8)?;
 
     // FIXME: not very efficient, but we need to rework the `Bits` helper and refactor a bit otherwise
     let unencoded_bits = unencoded_bits.to_bitvec();
@@ -193,14 +214,19 @@ fn read_encoded_bytes(
     // (the number of bytes to be copied).
 
     let length_token_size = bits.leading_ones();
-    bits.split_to(length_token_size + 1); // length token + zero bit
+    // Shellden patch: lengths stop at 65535 (a 15-bit token); longer ones
+    // overflow the length and the bit loads.
+    if length_token_size > 15 {
+        return Err(ZgfxError::TokenBitsNotFound);
+    }
+    take(bits, length_token_size + 1)?; // length token + zero bit
 
     let length = if length_token_size == 0 {
         // special case
 
         3
     } else {
-        let length = bits.split_to(length_token_size + 1).load_be::<usize>();
+        let length = take(bits, length_token_size + 1)?.load_be::<usize>();
 
         let length_token_size = u32::try_from(length_token_size)
             .map_err(|_| ZgfxError::InvalidIntegralConversion("length of the token size"))?;

@@ -87,20 +87,20 @@ pub fn decode_first_pass(
     Ok(())
 }
 
-/// Decode an upgrade-pass component from SRL and raw data streams.
+/// Shellden patch: decode an upgrade-pass component the way FreeRDP's
+/// `progressive_rfx_upgrade_component` does (MS-RDPEGFX 3.2.8.1.2.2).
 ///
-/// For each coefficient position:
-/// - DAS = 0 (zero): decode from SRL stream, update DAS if non-zero
-/// - DAS != 0 (non-zero): decode raw magnitude bits, accumulate
+/// The SRL and raw streams run on across all ten bands of the component
+/// (they are not restarted per band); the SRL reader starts at kp = 8 and
+/// remembers whether a unary value is due; LL3 reads raw bits for every
+/// coefficient whatever its sign; and an added value is shifted by
+/// `BitPos - 1`, where BitPos is the base quant plus the progressive one.
+/// The upstream version did none of that, so every refined tile was
+/// garbage (solid navy or white 64×64 blocks on Windows desktops).
 ///
-/// # Arguments
-/// - `srl_data`: SRL-encoded stream for zero-DAS positions
-/// - `raw_data`: raw bit stream for non-zero-DAS positions
-/// - `prev_prog_quant`: BitPos values from previous quality level
-/// - `curr_prog_quant`: BitPos values for this quality level
-/// - `use_reduce_extrapolate`: whether to use asymmetric band sizes
-/// - `coefficients`: coefficient buffer to accumulate into (modified in-place)
-/// - `sign`: DAS sign buffer (modified in-place when zeros become non-zero)
+/// `prev_bit_pos` / `curr_bit_pos` are the base + progressive quant of the
+/// previous and of this pass. Returns false when the streams were not used
+/// up exactly (FreeRDP rejects such a tile too).
 ///
 /// # Panics
 ///
@@ -108,74 +108,137 @@ pub fn decode_first_pass(
 pub fn decode_upgrade_pass(
     srl_data: &[u8],
     raw_data: &[u8],
-    prev_prog_quant: &ComponentCodecQuant,
-    curr_prog_quant: &ComponentCodecQuant,
+    prev_bit_pos: &ComponentCodecQuant,
+    curr_bit_pos: &ComponentCodecQuant,
     use_reduce_extrapolate: bool,
     coefficients: &mut [i16],
     sign: &mut [i8],
-) {
+) -> bool {
     assert!(coefficients.len() >= COEFFICIENTS_PER_COMPONENT);
     assert!(sign.len() >= COEFFICIENTS_PER_COMPONENT);
 
-    let bands = get_band_layout(use_reduce_extrapolate);
-
-    for (band_idx, band) in bands.iter().enumerate() {
-        let prev_bit_pos = prev_prog_quant.for_band(band_idx);
-        let curr_bit_pos = curr_prog_quant.for_band(band_idx);
-
-        // Number of raw bits per coefficient in this band
-        let num_bits = prev_bit_pos.saturating_sub(curr_bit_pos);
+    let mut srl = SrlReader::new(srl_data);
+    let mut raw = BitStream::new(raw_data);
+    for (band_idx, band) in get_band_layout(use_reduce_extrapolate).iter().enumerate() {
+        let curr = curr_bit_pos.for_band(band_idx);
+        let num_bits = u32::from(prev_bit_pos.for_band(band_idx).saturating_sub(curr));
         if num_bits == 0 {
             continue;
         }
-
-        // Count zero-DAS positions in this band (for SRL decode)
-        let zero_count = band_zero_count(sign, band);
-
-        // SRL decode for zero-DAS positions
-        let srl_values = srl::decode_srl(srl_data, zero_count, num_bits);
-
-        // Apply upgrade values to this band
-        let mut srl_idx = 0;
-        let mut raw_reader = RawBitReader::new(raw_data);
-
-        for i in 0..band.count() {
-            let coeff_idx = band.offset + i;
-            let is_ll3 = band_idx == 9;
-
-            if sign[coeff_idx] == SIGN_ZERO {
-                // Zero-DAS: get value from SRL stream
-                let value = if srl_idx < srl_values.len() {
-                    srl_values[srl_idx]
-                } else {
-                    0
-                };
-                srl_idx += 1;
-
-                if value != 0 {
-                    // Coefficient transitions from zero to non-zero
-                    let shifted = i32::from(value) << i32::from(curr_bit_pos);
-                    coefficients[coeff_idx] = clamp_i16(shifted);
-                    sign[coeff_idx] = if value > 0 { SIGN_POSITIVE } else { SIGN_NEGATIVE };
-                }
+        let shift = u32::from(curr.saturating_sub(1));
+        let is_ll3 = band_idx == 9;
+        for i in band.offset..band.offset + band.count() {
+            let input = if is_ll3 {
+                i32::try_from(raw.read_bits(num_bits)).unwrap_or(0)
             } else {
-                // Non-zero DAS: read raw magnitude bits
-                let raw_mag = raw_reader.read_bits(u32::from(num_bits));
-
-                if raw_mag != 0 {
-                    // raw_mag fits in i32 (at most 2^15 from bit stream)
-                    let mag_i32 = i32::try_from(raw_mag).unwrap_or(i32::MAX);
-                    let shifted = mag_i32 << i32::from(curr_bit_pos);
-                    if is_ll3 || sign[coeff_idx] == SIGN_POSITIVE {
-                        // LL3 is always positive; positive DAS adds
-                        coefficients[coeff_idx] = clamp_i16(i32::from(coefficients[coeff_idx]) + shifted);
-                    } else {
-                        // Negative DAS subtracts
-                        coefficients[coeff_idx] = clamp_i16(i32::from(coefficients[coeff_idx]) - shifted);
+                match sign[i] {
+                    SIGN_ZERO => {
+                        let value = srl.read(num_bits);
+                        sign[i] = match value.cmp(&0) {
+                            core::cmp::Ordering::Greater => SIGN_POSITIVE,
+                            core::cmp::Ordering::Less => SIGN_NEGATIVE,
+                            core::cmp::Ordering::Equal => SIGN_ZERO,
+                        };
+                        i32::from(value)
+                    }
+                    s => {
+                        let magnitude = i32::try_from(raw.read_bits(num_bits)).unwrap_or(0);
+                        if s > 0 { magnitude } else { -magnitude }
                     }
                 }
+            };
+            coefficients[i] = clamp_i16(i32::from(coefficients[i]) + (input << shift));
+        }
+    }
+    raw.used_bytes() == raw_data.len() && srl.used_bytes() == srl_data.len()
+}
+
+/// MSB-first bit reader; reads past the end give zero bits but still count.
+struct BitStream<'a> {
+    data: &'a [u8],
+    position: usize,
+}
+
+impl<'a> BitStream<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, position: 0 }
+    }
+
+    fn read_bit(&mut self) -> bool {
+        let bit = self
+            .data
+            .get(self.position / 8)
+            .is_some_and(|byte| (byte >> (7 - self.position % 8)) & 1 != 0);
+        self.position += 1;
+        bit
+    }
+
+    fn read_bits(&mut self, count: u32) -> u32 {
+        (0..count).fold(0, |value, _| (value << 1) | u32::from(self.read_bit()))
+    }
+
+    /// Bytes taken, the last one padded.
+    fn used_bytes(&self) -> usize {
+        self.position.div_ceil(8)
+    }
+}
+
+/// FreeRDP's `progressive_rfx_srl_read`: adaptive zero runs, then a sign
+/// and a truncated-unary magnitude.
+struct SrlReader<'a> {
+    bits: BitStream<'a>,
+    kp: u32,
+    unary_next: bool,
+    nz: u32,
+}
+
+impl<'a> SrlReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            bits: BitStream::new(data),
+            kp: 8,
+            unary_next: false,
+            nz: 0,
+        }
+    }
+
+    fn read(&mut self, num_bits: u32) -> i16 {
+        if self.nz > 0 {
+            self.nz -= 1;
+            return 0;
+        }
+        let k = self.kp / 8;
+        if !self.unary_next {
+            if !self.bits.read_bit() {
+                self.nz = (1u32 << k) - 1;
+                self.kp = (self.kp + 4).min(80);
+                return 0;
+            }
+            self.unary_next = true;
+            self.nz = self.bits.read_bits(k);
+            if self.nz > 0 {
+                self.nz -= 1;
+                return 0;
             }
         }
+        self.unary_next = false;
+        let negative = self.bits.read_bit();
+        self.kp = self.kp.saturating_sub(6);
+        let mut magnitude: u32 = 1;
+        if num_bits > 1 {
+            let max = (1u32 << num_bits) - 1;
+            while magnitude < max && !self.bits.read_bit() {
+                magnitude += 1;
+            }
+        }
+        let magnitude = i16::try_from(magnitude).unwrap_or(i16::MAX);
+        if negative { -magnitude } else { magnitude }
+    }
+
+    /// Bytes taken; one trailing byte beyond them is the encoder's pad.
+    fn used_bytes(&self) -> usize {
+        let used = self.bits.used_bytes();
+        if self.bits.data.len() == used + 1 { used + 1 } else { used }
     }
 }
 
@@ -540,21 +603,20 @@ fn ll3_offset(use_reduce_extrapolate: bool) -> usize {
     }
 }
 
-/// Count zero-DAS positions within a band.
-fn band_zero_count(sign: &[i8], band: &BandInfo) -> usize {
-    let start = band.offset;
-    let end = start + band.count();
-    sign[start..end].iter().filter(|&&s| s == SIGN_ZERO).count()
-}
-
-/// Clamp i32 to u8 range (0-255).
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_sign_loss,
-    reason = "value is clamped to 0..255 before cast"
-)]
-fn clamp_u8(value: i32) -> u8 {
-    value.clamp(0, 255) as u8
+/// Band-wise sum of two quants (base + progressive = BitPos).
+fn add_quants(a: &ComponentCodecQuant, b: &ComponentCodecQuant) -> ComponentCodecQuant {
+    ComponentCodecQuant {
+        ll3: a.ll3.saturating_add(b.ll3),
+        hl3: a.hl3.saturating_add(b.hl3),
+        lh3: a.lh3.saturating_add(b.lh3),
+        hh3: a.hh3.saturating_add(b.hh3),
+        hl2: a.hl2.saturating_add(b.hl2),
+        lh2: a.lh2.saturating_add(b.lh2),
+        hh2: a.hh2.saturating_add(b.hh2),
+        hl1: a.hl1.saturating_add(b.hl1),
+        lh1: a.lh1.saturating_add(b.lh1),
+        hh1: a.hh1.saturating_add(b.hh1),
+    }
 }
 
 /// Clamp i32 to i16 range.
@@ -573,7 +635,7 @@ fn clamp_i16(value: i32) -> i16 {
 
 /// Writes raw magnitude bits MSB-first to a byte stream.
 ///
-/// Symmetric counterpart of [`RawBitReader`]. Callers are expected to pass
+/// Symmetric counterpart of the decoder's `BitStream`. Callers are expected to pass
 /// `count <= 32` to [`write_bits`](Self::write_bits); the upgrade-pass call
 /// site bounds `count` by `prev_bit_pos - curr_bit_pos` which is at most a
 /// few bits in practice. `count > 32` reads beyond `u32` width in the shift
@@ -621,57 +683,6 @@ impl RawBitWriter {
     }
 }
 
-/// Reads raw magnitude bits MSB-first from a byte stream.
-///
-/// Past-end-of-stream reads return zero bits rather than an error: a
-/// truncated `raw_data` produces zero coefficient magnitudes (no-op upgrade)
-/// for the missing positions, matching the FreeRDP reference implementation's
-/// tolerance for short truncation in this exact upgrade path.
-///
-/// Callers are expected to pass `count <= 32` to [`read_bits`](Self::read_bits);
-/// the upgrade-pass call site bounds `count` by `prev_bit_pos - curr_bit_pos`
-/// which is at most a few bits in practice.
-struct RawBitReader<'a> {
-    data: &'a [u8],
-    byte_idx: usize,
-    bit_idx: u8,
-}
-
-impl<'a> RawBitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self {
-            data,
-            byte_idx: 0,
-            bit_idx: 0,
-        }
-    }
-
-    /// Read `count` bits MSB-first into a `u32`. Bits past the end of the
-    /// underlying stream read as zero.
-    fn read_bits(&mut self, count: u32) -> u32 {
-        let mut value = 0u32;
-        for _ in 0..count {
-            value = (value << 1) | u32::from(self.read_bit());
-        }
-        value
-    }
-
-    /// Read one bit. Returns `false` past end-of-stream by design (see
-    /// type-level docs).
-    fn read_bit(&mut self) -> bool {
-        if self.byte_idx >= self.data.len() {
-            return false;
-        }
-        let bit = (self.data[self.byte_idx] >> (7 - self.bit_idx)) & 1 != 0;
-        self.bit_idx += 1;
-        if self.bit_idx >= 8 {
-            self.bit_idx = 0;
-            self.byte_idx += 1;
-        }
-        bit
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Tile state machine
 // ---------------------------------------------------------------------------
@@ -689,8 +700,9 @@ pub struct TileState {
     pub coefficients: [[i16; COEFFICIENTS_PER_COMPONENT]; 3],
     /// Tri-state sign tracking per component (DAS array).
     pub sign: [[i8; COEFFICIENTS_PER_COMPONENT]; 3],
-    /// Progressive quantization BitPos from the last applied pass.
-    pub prog_quant: [ComponentCodecQuant; 3],
+    /// BitPos of the last applied pass: base quant plus progressive quant
+    /// (FreeRDP's `yBitPos`, `cbBitPos`, `crBitPos`).
+    pub bit_pos: [ComponentCodecQuant; 3],
     /// Base quantization indices (Y, Cb, Cr) into the region's quant table.
     pub quant_idx: [u8; 3],
     /// Progressive pass counter (0 = no data, 1 = first pass complete, 2+ = upgrade).
@@ -709,7 +721,7 @@ impl TileState {
         Self {
             coefficients: [[0; COEFFICIENTS_PER_COMPONENT]; 3],
             sign: [[0; COEFFICIENTS_PER_COMPONENT]; 3],
-            prog_quant: [ComponentCodecQuant::LOSSLESS; 3],
+            bit_pos: [ComponentCodecQuant::LOSSLESS; 3],
             quant_idx: [0; 3],
             pass: 0,
             is_difference: false,
@@ -740,14 +752,18 @@ impl TileState {
         prog_quants: [ComponentCodecQuant; 3],
         quant_idx: [u8; 3],
         quality: u8,
-        use_reduce_extrapolate: bool,
+        (use_reduce_extrapolate, difference): (bool, bool),
     ) -> Result<(), RlgrError> {
+        // Shellden patch: a difference tile (RFX_TILE_DIFFERENCE) carries
+        // coefficients to add to the tile's last ones, as FreeRDP does;
+        // read as a whole tile it drew the difference itself.
+        let previous = difference.then_some(self.coefficients);
         self.pass = 1;
         self.quality = quality;
         self.quant_idx = quant_idx;
         self.use_reduce_extrapolate = use_reduce_extrapolate;
-        self.is_difference = false;
-        self.prog_quant = prog_quants;
+        self.is_difference = difference;
+        self.bit_pos = core::array::from_fn(|c| add_quants(base_quants[c], &prog_quants[c]));
 
         for c in 0..3 {
             decode_first_pass(
@@ -758,6 +774,13 @@ impl TileState {
                 &mut self.coefficients[c],
                 &mut self.sign[c],
             )?;
+        }
+        if let Some(previous) = previous {
+            for (now, before) in self.coefficients.iter_mut().zip(previous.iter()) {
+                for (n, b) in now.iter_mut().zip(before.iter()) {
+                    *n = n.saturating_add(*b);
+                }
+            }
         }
 
         Ok(())
@@ -770,32 +793,38 @@ impl TileState {
     /// # Arguments
     /// - `srl_data`: SRL-encoded streams for [Y, Cb, Cr]
     /// - `raw_data`: raw bit streams for [Y, Cb, Cr]
+    /// - `base_quants`: base quantization values for [Y, Cb, Cr]
     /// - `prog_quants`: progressive quantization for this upgrade level
     /// - `quality`: progressive quality byte for this pass
+    ///
+    /// Returns false when a component's streams were not used up exactly.
     pub fn decode_upgrade(
         &mut self,
-        srl_data: [&[u8]; 3],
-        raw_data: [&[u8]; 3],
+        (srl_data, raw_data): ([&[u8]; 3], [&[u8]; 3]),
+        base_quants: [&ComponentCodecQuant; 3],
         prog_quants: [ComponentCodecQuant; 3],
         quality: u8,
-    ) {
-        let prev_prog_quant = self.prog_quant;
-
+    ) -> bool {
+        let prev = self.bit_pos;
+        let curr: [ComponentCodecQuant; 3] =
+            core::array::from_fn(|c| add_quants(base_quants[c], &prog_quants[c]));
+        let mut whole = true;
         for c in 0..3 {
-            decode_upgrade_pass(
+            whole &= decode_upgrade_pass(
                 srl_data[c],
                 raw_data[c],
-                &prev_prog_quant[c],
-                &prog_quants[c],
+                &prev[c],
+                &curr[c],
                 self.use_reduce_extrapolate,
                 &mut self.coefficients[c],
                 &mut self.sign[c],
             );
         }
 
-        self.prog_quant = prog_quants;
+        self.bit_pos = curr;
         self.quality = quality;
         self.pass = self.pass.saturating_add(1);
+        whole
     }
 
     /// Reconstruct the tile to spatial domain and write RGBA pixels.
@@ -828,22 +857,16 @@ impl TileState {
             crate::dwt::decode(&mut cr_buf, &mut dwt_temp);
         }
 
-        // YCbCr to RGBA conversion
-        for i in 0..64 * 64 {
-            let y = i32::from(y_buf[i]) + 128;
-            let cb = i32::from(cb_buf[i]);
-            let cr = i32::from(cr_buf[i]);
-
-            // ITU-R BT.601 YCbCr to RGB conversion
-            let r = y + ((cr * 91881 + 32768) >> 16);
-            let g = y - ((cb * 22554 + cr * 46802 + 32768) >> 16);
-            let b = y + ((cb * 116130 + 32768) >> 16);
-
-            let off = i * 4;
-            pixels[off] = clamp_u8(r);
-            pixels[off + 1] = clamp_u8(g);
-            pixels[off + 2] = clamp_u8(b);
-            pixels[off + 3] = 0xFF;
+        // Shellden patch: the coefficients are 11.5 fixed point, as in
+        // RemoteFX (MS-RDPRFX 3.1.8.1.4); converting them as plain bytes
+        // saturated every color. The RemoteFX decoder's conversion is right.
+        let ycbcr = crate::color_conversion::YCbCrBuffer {
+            y: &y_buf,
+            cb: &cb_buf,
+            cr: &cr_buf,
+        };
+        if crate::color_conversion::ycbcr_to_rgba(ycbcr, &mut pixels[..64 * 64 * 4]).is_err() {
+            pixels[..64 * 64 * 4].fill(0);
         }
     }
 }
@@ -954,6 +977,19 @@ pub struct DecodedTile {
     pub pixels: Vec<u8>,
 }
 
+/// Shellden patch: one REGION's decoded tiles with the rectangles they
+/// update. Only the parts of a tile inside those rectangles are drawn
+/// (FreeRDP's `update_tiles`): Windows codes neighbouring windows in
+/// separate regions and contexts, and a tile's pixels outside its own
+/// region's rectangles are not the screen's.
+pub struct DecodedRegion {
+    pub rects: Vec<ironrdp_pdu::codecs::rfx::RfxRectangle>,
+    pub tiles: Vec<DecodedTile>,
+    /// Tiles (x, y) that did not decode, or upgrades of a tile never coded:
+    /// nothing of them is drawn.
+    pub skipped: Vec<(u16, u16)>,
+}
+
 /// Per-axis cap on surface dimensions, in pixels.
 ///
 /// Per MS-RDPEGFX 2.2.2.14 RDPGFX_RESET_GRAPHICS_PDU, the normative maximum
@@ -979,6 +1015,8 @@ pub enum ProgressiveDecodeError {
     InvalidQuantIndex { index: usize, table_len: usize },
     /// Surface dimensions exceed [`MAX_SURFACE_DIM`] per axis.
     SurfaceTooLarge { width: u16, height: u16 },
+    /// An upgrade pass did not use up its SRL and raw streams exactly.
+    UpgradeLength { x_idx: u16, y_idx: u16 },
 }
 
 impl core::fmt::Display for ProgressiveDecodeError {
@@ -992,6 +1030,9 @@ impl core::fmt::Display for ProgressiveDecodeError {
             }
             Self::InvalidQuantIndex { index, table_len } => {
                 write!(f, "quant index {index} exceeds table length {table_len}")
+            }
+            Self::UpgradeLength { x_idx, y_idx } => {
+                write!(f, "tile ({x_idx}, {y_idx}) upgrade streams not used up exactly")
             }
             Self::SurfaceTooLarge { width, height } => {
                 write!(
@@ -1016,16 +1057,17 @@ impl From<RlgrError> for ProgressiveDecodeError {
     }
 }
 
-/// Per-context progressive state, identified by codec_context_id.
-struct ProgressiveContext {
-    surface: SurfaceTiles,
-}
-
 /// High-level progressive bitmap decoder for EGFX WireToSurface2 processing.
 ///
-/// Maintains per-context tile state across frames, keyed by `codec_context_id`.
-/// Feed it progressive bitmap data from `WireToSurface2Pdu.bitmap_data` and
-/// get back decoded RGBA tiles for compositing.
+/// Shellden patch: tile state is kept per SURFACE (FreeRDP's
+/// `progressive_create_surface_context`), not per codec context. Windows
+/// opens a new codec context for almost every update and deletes it right
+/// after (RDPGFX_DELETE_ENCODING_CONTEXT), yet a later context's tiles
+/// build on the earlier ones: a difference tile (RFX_TILE_DIFFERENCE) or an
+/// upgrade read against a fresh context added to zeros and painted solid
+/// gray blocks over icons and the taskbar (C31). Feed it progressive bitmap
+/// data from `WireToSurface2Pdu.bitmap_data` and get back decoded RGBA
+/// tiles for compositing.
 ///
 /// # Usage
 ///
@@ -1033,25 +1075,25 @@ struct ProgressiveContext {
 /// let mut decoder = ProgressiveDecoder::new();
 ///
 /// // On receiving WireToSurface2Pdu:
-/// let tiles = decoder.decode_bitmap(
-///     pdu.codec_context_id,
+/// let regions = decoder.decode_bitmap(
+///     pdu.surface_id,
 ///     surface_width, surface_height,
 ///     &pdu.bitmap_data,
 /// )?;
 ///
-/// for tile in &tiles {
-///     blit_tile(surface, tile.x_idx, tile.y_idx, &tile.pixels);
+/// for tile in regions.iter().flat_map(|r| &r.tiles) {
+///     blit_tile_clipped(surface, tile.x_idx, tile.y_idx, &tile.pixels, &region.rects);
 /// }
 /// ```
 pub struct ProgressiveDecoder {
-    contexts: BTreeMap<u32, ProgressiveContext>,
+    surfaces: BTreeMap<u16, SurfaceTiles>,
 }
 
 impl ProgressiveDecoder {
-    /// Create a new progressive decoder with no context state.
+    /// Create a new progressive decoder with no surface state.
     pub fn new() -> Self {
         Self {
-            contexts: BTreeMap::new(),
+            surfaces: BTreeMap::new(),
         }
     }
 
@@ -1061,101 +1103,109 @@ impl ProgressiveDecoder {
     /// returns RGBA pixel data for each tile that was updated.
     ///
     /// # Arguments
-    /// - `codec_context_id`: context ID from the WireToSurface2Pdu
+    /// - `surface_id`: surface ID from the WireToSurface2Pdu (whose tile
+    ///   state it updates; its codec context ID does not matter)
     /// - `surface_width`: surface width in pixels (for tile grid sizing)
     /// - `surface_height`: surface height in pixels
     /// - `bitmap_data`: raw progressive block stream from the PDU
     pub fn decode_bitmap(
         &mut self,
-        codec_context_id: u32,
+        surface_id: u16,
         surface_width: u16,
         surface_height: u16,
         bitmap_data: &[u8],
-    ) -> Result<Vec<DecodedTile>, ProgressiveDecodeError> {
+    ) -> Result<Vec<DecodedRegion>, ProgressiveDecodeError> {
         use ironrdp_pdu::codecs::rfx::progressive::{ProgressiveBlock, decode_progressive_stream};
 
         let blocks = decode_progressive_stream(bitmap_data)?;
 
-        // Extract the band-layout flag from the CONTEXT block when present.
-        // Per MS-RDPEGFX 2.2.4.2 the SYNC + CONTEXT blocks establish a codec
-        // context once (keyed by `codec_context_id`) and are not required to be
-        // repeated on subsequent frames that reference the same context.
-        // Real-world servers (xrdp, GNOME Remote Desktop) omit the CONTEXT
-        // block on every frame after the first one that established the
-        // context. The strict requirement rejected each of those frames with
-        // `MissingBlock("CONTEXT")`, freezing the image on the coarse first
-        // pass.
-        //
-        // Fall back to the value stored when the context was first created.
-        // Only error when neither source is available, i.e. the very first
-        // frame for a context arrived without a CONTEXT block.
-        let use_reduce_extrapolate = match blocks.iter().find_map(|block| match block {
-            ProgressiveBlock::Context(ctx) => Some(ctx.uses_reduce_extrapolate()),
-            _ => None,
-        }) {
-            Some(v) => v,
-            None => self
-                .contexts
-                .get(&codec_context_id)
-                .map(|c| c.surface.use_reduce_extrapolate)
-                .ok_or(ProgressiveDecodeError::MissingBlock("CONTEXT"))?,
-        };
-
-        // Get or create the context for this codec_context_id
-        let context = match self.contexts.entry(codec_context_id) {
+        // Shellden patch: the band layout is the REGION's flag
+        // (RFX_DWT_REDUCE_EXTRAPOLATE, MS-RDPEGFX 2.2.4.2.1.4), as FreeRDP
+        // reads it. Bit 0 of the CONTEXT block is RFX_SUBBAND_DIFFING, and
+        // Windows sends that block once per channel, not once per codec
+        // context: requiring it dropped every update of every later context
+        // (`MissingBlock("CONTEXT")`), so new windows never painted and old
+        // tiles showed through.
+        let surface = match self.surfaces.entry(surface_id) {
             Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => {
-                let surface = SurfaceTiles::new(surface_width, surface_height, use_reduce_extrapolate)?;
-                e.insert(ProgressiveContext { surface })
-            }
+            Entry::Vacant(e) => e.insert(SurfaceTiles::new(surface_width, surface_height, true)?),
         };
 
         // If surface dimensions changed, reallocate
         let expected_wide = surface_width.div_ceil(64);
         let expected_high = surface_height.div_ceil(64);
-        if context.surface.tiles_wide != expected_wide || context.surface.tiles_high != expected_high {
-            context.surface = SurfaceTiles::new(surface_width, surface_height, use_reduce_extrapolate)?;
+        if surface.tiles_wide != expected_wide || surface.tiles_high != expected_high {
+            *surface = SurfaceTiles::new(surface_width, surface_height, true)?;
         }
-        context.surface.use_reduce_extrapolate = use_reduce_extrapolate;
 
-        let mut decoded_tiles = Vec::new();
-
-        // Process REGION blocks (the main content)
+        let mut regions = Vec::new();
         for block in &blocks {
-            let region = match block {
-                ProgressiveBlock::Region(r) => r,
-                _ => continue,
+            let ProgressiveBlock::Region(region) = block else {
+                continue;
             };
-
-            let quant_vals = &region.quant_vals;
-            let prog_quant_vals = &region.quant_prog_vals;
-
+            let extrapolate = region.uses_reduce_extrapolate();
+            surface.use_reduce_extrapolate = extrapolate;
+            let mut tiles = Vec::new();
+            let mut skipped = Vec::new();
+            // Shellden patch: a tile that does not decode is skipped, never
+            // the update's other tiles (one bad tile left the rest unpainted),
+            // and named in `skipped` with upgrades of tiles never coded.
             for tile_block in &region.tiles {
-                let tiles = decode_tile_block(
-                    &mut context.surface,
+                match decode_tile_block(
+                    surface,
                     tile_block,
-                    quant_vals,
-                    prog_quant_vals,
-                    use_reduce_extrapolate,
-                )?;
-                decoded_tiles.extend(tiles);
+                    &region.quant_vals,
+                    &region.quant_prog_vals,
+                    extrapolate,
+                ) {
+                    Ok(decoded) if !decoded.is_empty() => tiles.extend(decoded),
+                    _ => skipped.push((tile_block.x_idx(), tile_block.y_idx())),
+                }
             }
+            regions.push(DecodedRegion {
+                rects: region.rects.clone(),
+                tiles,
+                skipped,
+            });
         }
 
-        Ok(decoded_tiles)
+        Ok(regions)
     }
 
-    /// Delete a codec context, freeing its tile state.
-    ///
-    /// Called when the server sends RDPGFX_DELETE_ENCODING_CONTEXT.
-    pub fn delete_context(&mut self, codec_context_id: u32) {
-        self.contexts.remove(&codec_context_id);
+    /// Forget a surface's tile state (RDPGFX_DELETE_SURFACE, or a surface ID
+    /// created again). RDPGFX_DELETE_ENCODING_CONTEXT never calls this.
+    pub fn delete_surface(&mut self, surface_id: u16) {
+        self.surfaces.remove(&surface_id);
     }
 
-    /// Reset all contexts (e.g., on EGFX channel reset).
+    /// Reset all surfaces (e.g., on EGFX channel reset).
     pub fn reset(&mut self) {
-        self.contexts.clear();
+        self.surfaces.clear();
     }
+}
+
+/// RFX_TILE_DIFFERENCE (MS-RDPEGFX 2.2.4.2.1.5): the tile's coefficients
+/// add to its previous ones.
+const TILE_DIFFERENCE: u8 = 0x01;
+
+/// Shellden patch: the progressive BitPos of a tile pass. Quality 0xFF is
+/// full quality — every BitPos zero (FreeRDP's `quantProgValFull`), never
+/// an index into the region's table; Windows sends it whenever a tile goes
+/// straight to (or finishes at) full quality, and reading it as an index
+/// failed the whole update, leaving 64×64 holes that never filled.
+fn prog_quants(
+    table: &[ironrdp_pdu::codecs::rfx::progressive::ProgressiveCodecQuant],
+    quality: u8,
+) -> Result<[ComponentCodecQuant; 3], ProgressiveDecodeError> {
+    if quality == 0xFF {
+        return Ok([ComponentCodecQuant::LOSSLESS; 3]);
+    }
+    let index = usize::from(quality);
+    let pq = table.get(index).ok_or(ProgressiveDecodeError::InvalidQuantIndex {
+        index,
+        table_len: table.len(),
+    })?;
+    Ok([pq.y_quant, pq.cb_quant, pq.cr_quant])
 }
 
 #[expect(
@@ -1200,7 +1250,7 @@ fn decode_tile_block(
                 [prog, prog, prog],
                 [tile.quant_idx_y, tile.quant_idx_cb, tile.quant_idx_cr],
                 0xFF, // full quality
-                use_reduce_extrapolate,
+                (use_reduce_extrapolate, tile.flags & TILE_DIFFERENCE != 0),
             )?;
 
             let mut pixels = vec![0u8; 64 * 64 * 4];
@@ -1228,22 +1278,15 @@ fn decode_tile_block(
                 });
             }
 
-            let pq_idx = usize::from(tile.quality);
-            if pq_idx >= prog_quant_vals.len() {
-                return Err(ProgressiveDecodeError::InvalidQuantIndex {
-                    index: pq_idx,
-                    table_len: prog_quant_vals.len(),
-                });
-            }
-            let pq = &prog_quant_vals[pq_idx];
+            let prog = prog_quants(prog_quant_vals, tile.quality)?;
 
             tile_state.decode_first(
                 [tile.y_data, tile.cb_data, tile.cr_data],
                 [&quant_vals[q_y], &quant_vals[q_cb], &quant_vals[q_cr]],
-                [pq.y_quant, pq.cb_quant, pq.cr_quant],
+                prog,
                 [tile.quant_idx_y, tile.quant_idx_cb, tile.quant_idx_cr],
                 tile.quality,
-                use_reduce_extrapolate,
+                (use_reduce_extrapolate, tile.flags & TILE_DIFFERENCE != 0),
             )?;
 
             let mut pixels = vec![0u8; 64 * 64 * 4];
@@ -1265,21 +1308,28 @@ fn decode_tile_block(
                 return Ok(Vec::new());
             }
 
-            let pq_idx = usize::from(tile.quality);
-            if pq_idx >= prog_quant_vals.len() {
+            let base = [tile.quant_idx_y, tile.quant_idx_cb, tile.quant_idx_cr]
+                .map(|q| quant_vals.get(usize::from(q)));
+            let [Some(q_y), Some(q_cb), Some(q_cr)] = base else {
                 return Err(ProgressiveDecodeError::InvalidQuantIndex {
-                    index: pq_idx,
-                    table_len: prog_quant_vals.len(),
+                    index: usize::from(tile.quant_idx_y.max(tile.quant_idx_cb).max(tile.quant_idx_cr)),
+                    table_len: quant_vals.len(),
                 });
-            }
-            let pq = &prog_quant_vals[pq_idx];
+            };
+            let prog = prog_quants(prog_quant_vals, tile.quality)?;
 
-            tile_state.decode_upgrade(
-                [tile.y_srl_data, tile.cb_srl_data, tile.cr_srl_data],
-                [tile.y_raw_data, tile.cb_raw_data, tile.cr_raw_data],
-                [pq.y_quant, pq.cb_quant, pq.cr_quant],
+            let whole = tile_state.decode_upgrade(
+                (
+                    [tile.y_srl_data, tile.cb_srl_data, tile.cr_srl_data],
+                    [tile.y_raw_data, tile.cb_raw_data, tile.cr_raw_data],
+                ),
+                [q_y, q_cb, q_cr],
+                prog,
                 tile.quality,
             );
+            if !whole {
+                return Err(ProgressiveDecodeError::UpgradeLength { x_idx, y_idx });
+            }
 
             let mut pixels = vec![0u8; 64 * 64 * 4];
             tile_state.reconstruct_to_rgba(&mut pixels);
@@ -1450,10 +1500,11 @@ mod tests {
     #[test]
     fn raw_bit_reader_basic() {
         let data = [0b10110000, 0b01010000];
-        let mut reader = RawBitReader::new(&data);
+        let mut reader = BitStream::new(&data);
         assert_eq!(reader.read_bits(4), 0b1011);
         assert_eq!(reader.read_bits(4), 0b0000);
         assert_eq!(reader.read_bits(4), 0b0101);
+        assert_eq!(reader.used_bytes(), 2);
     }
 
     #[test]
@@ -1465,75 +1516,73 @@ mod tests {
     }
 
     #[test]
-    fn band_zero_count_counts_correctly() {
-        let mut sign = [0i8; 4096];
-        // Band 0 (HL1): offset 0, count 1024
-        sign[0] = SIGN_POSITIVE;
-        sign[1] = SIGN_NEGATIVE;
-        sign[2] = SIGN_ZERO;
-        // Rest are SIGN_ZERO by default
-
-        let bands = standard_band_layout();
-        assert_eq!(band_zero_count(&sign, &bands[0]), 1022); // 1024 - 2 non-zero
-    }
-
-    #[test]
     fn ll3_offsets_correct() {
         assert_eq!(ll3_offset(false), 4032);
         assert_eq!(ll3_offset(true), 4015);
     }
 
+    /// BitPos with only HL1 or only LL3 set (the other bands add no bits).
+    fn bit_pos(hl1: u8, ll3: u8) -> ComponentCodecQuant {
+        ComponentCodecQuant { hl1, ll3, ..ComponentCodecQuant::LOSSLESS }
+    }
+
     #[test]
-    fn upgrade_pass_zero_das_becomes_nonzero() {
-        let mut coefficients = vec![0i16; 4096];
-        let mut sign = vec![SIGN_ZERO; 4096];
-
-        // Set up SRL data that produces a non-zero value for the first position
-        // For band 0 (HL1), with num_bits=2, SRL should produce some values
-        let prev_prog_quant = ComponentCodecQuant {
-            ll3: 0,
-            hl3: 0,
-            lh3: 0,
-            hh3: 0,
-            hl2: 0,
-            lh2: 0,
-            hh2: 0,
-            hl1: 4,
-            lh1: 0,
-            hh1: 0,
-        };
-        let curr_prog_quant = ComponentCodecQuant {
-            ll3: 0,
-            hl3: 0,
-            lh3: 0,
-            hh3: 0,
-            hl2: 0,
-            lh2: 0,
-            hh2: 0,
-            hl1: 2,
-            lh1: 0,
-            hh1: 0,
-        };
-
-        // Simple SRL data: a non-zero value (the SRL decoder will interpret
-        // bits as magnitude + sign). With num_bits=2, k=0 initially,
-        // it goes straight to magnitude decode.
-        let srl_data = vec![0b01000000, 0x00]; // sign=0(+), magnitude bits follow
-        let raw_data = vec![];
-
-        decode_upgrade_pass(
-            &srl_data,
-            &raw_data,
-            &prev_prog_quant,
-            &curr_prog_quant,
-            false,
+    fn upgrade_srl_runs_on_across_values_from_kp_8() {
+        // HL1 4 → 2: two bits, shift 1. From kp = 8 (k = 1): '1' then k=1
+        // bit '0' (no zeros), sign '0', unary '1' → +1. Then 18 '0' bits
+        // give runs 1,1,2,2,4,4,…,256,256 = the band's other 1022 zeros.
+        // 22 bits = 3 bytes, plus the encoder's pad byte.
+        let (mut coefficients, mut sign) = (vec![0i16; 4096], vec![SIGN_ZERO; 4096]);
+        let whole = decode_upgrade_pass(
+            &[0b1001_0000, 0, 0, 0],
+            &[],
+            &bit_pos(4, 0),
+            &bit_pos(2, 0),
+            true,
             &mut coefficients,
             &mut sign,
         );
+        assert!(whole);
+        assert_eq!(coefficients[0], 2);
+        assert_eq!(sign[0], SIGN_POSITIVE);
+        assert!(coefficients[1..].iter().all(|&c| c == 0));
 
-        // After decode, at least some positions should have been updated
-        // (exact values depend on SRL interpretation, but the function shouldn't panic)
+        // One byte more than the band needs is not a pad: rejected.
+        let (mut coefficients, mut sign) = (vec![0i16; 4096], vec![SIGN_ZERO; 4096]);
+        let srl = [0b1001_0000, 0, 0, 0, 0];
+        let whole = decode_upgrade_pass(&srl, &[], &bit_pos(4, 0), &bit_pos(2, 0), true, &mut coefficients, &mut sign);
+        assert!(!whole);
     }
+
+    #[test]
+    fn upgrade_ll3_reads_raw_bits_whatever_the_sign() {
+        // LL3 BitPos 2 → 1: one bit each, shift 0. All 81 LL3
+        // coefficients take a raw bit, the zero ones too (never SRL).
+        let (mut coefficients, mut sign) = (vec![0i16; 4096], vec![SIGN_ZERO; 4096]);
+        coefficients[4015] = 10;
+        sign[4015] = SIGN_POSITIVE;
+        let raw = [0xFF; 11]; // 81 bits → 11 bytes
+        let whole = decode_upgrade_pass(&[], &raw, &bit_pos(0, 2), &bit_pos(0, 1), true, &mut coefficients, &mut sign);
+        assert!(whole);
+        assert_eq!(coefficients[4015], 11);
+        assert!(coefficients[4016..].iter().all(|&c| c == 1));
+    }
+
+    #[test]
+    fn upgrade_raw_bits_follow_a_negative_sign_and_shift_by_bit_pos() {
+        // HL1 BitPos 8 → 6 (base 6 + prog 2 → base 6 + prog 0): two raw
+        // bits for the one signed coefficient, shifted by 6 - 1 = 5; the
+        // other 1022 are zero-signed and read zeros from SRL.
+        let (mut coefficients, mut sign) = (vec![0i16; 4096], vec![SIGN_ZERO; 4096]);
+        coefficients[0] = -64;
+        sign[0] = SIGN_NEGATIVE;
+        // SRL: 17 '0' bits from kp 8 cover 2+2+4+4+…+256+256+512 ≥ 1022 zeros.
+        let srl = [0, 0, 0];
+        let whole = decode_upgrade_pass(&srl, &[0b1100_0000], &bit_pos(8, 0), &bit_pos(6, 0), true, &mut coefficients, &mut sign);
+        assert!(whole);
+        assert_eq!(coefficients[0], -64 - (3 << 5));
+    }
+
 
     #[test]
     fn tile_state_default_is_zeroed() {
@@ -1592,18 +1641,18 @@ mod tests {
     #[test]
     fn decoder_new_is_empty() {
         let decoder = ProgressiveDecoder::new();
-        assert!(decoder.contexts.is_empty());
+        assert!(decoder.surfaces.is_empty());
     }
 
     #[test]
-    fn decoder_delete_nonexistent_context() {
+    fn decoder_delete_nonexistent_surface() {
         let mut decoder = ProgressiveDecoder::new();
-        // Should not panic on non-existent context
-        decoder.delete_context(42);
+        // Should not panic on non-existent surface
+        decoder.delete_surface(42);
     }
 
     #[test]
-    fn decoder_reset_clears_contexts() {
+    fn decoder_reset_clears_surfaces() {
         let mut decoder = ProgressiveDecoder::new();
 
         // Decode a minimal valid stream to create a context
@@ -1645,10 +1694,10 @@ mod tests {
         let encoded = encode_progressive_stream(&blocks).unwrap();
         let result = decoder.decode_bitmap(1, 640, 480, &encoded);
         assert!(result.is_ok());
-        assert_eq!(decoder.contexts.len(), 1);
+        assert_eq!(decoder.surfaces.len(), 1);
 
         decoder.reset();
-        assert!(decoder.contexts.is_empty());
+        assert!(decoder.surfaces.is_empty());
     }
 
     #[test]

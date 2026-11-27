@@ -5,6 +5,7 @@
 //! efficiently encode text, UI elements, and icons.
 
 mod glyph_cache;
+mod nscodec;
 mod vbar_cache;
 
 pub use self::glyph_cache::{GLYPH_CACHE_SIZE, GlyphCache, GlyphEntry};
@@ -41,9 +42,10 @@ impl ClearCodecDecoder {
     ///
     /// **Alpha contract:** ClearCodec is lossless on the three color channels
     /// (B, G, R) per MS-RDPEGFX 2.2.4.1. The wire format does not transmit
-    /// alpha; this decoder fills the alpha byte of every output pixel with
-    /// `0xFF` unconditionally. Callers that need to preserve alpha across the
-    /// network must transport it separately.
+    /// alpha; this decoder sets the alpha byte of every pixel a layer paints
+    /// to `0xFF`. Shellden patch (documentation only): a pixel no layer
+    /// paints stays all zeros, alpha included — it keeps the surface's
+    /// pixel (FreeRDP decodes in place), and callers tell it by alpha 0.
     pub fn decode(&mut self, data: &[u8], width: u16, height: u16) -> DecodeResult<Vec<u8>> {
         let mut src = ReadCursor::new(data);
         let stream = ClearCodecBitmapStream::decode(&mut src)?;
@@ -207,24 +209,33 @@ impl ClearCodecDecoder {
         bg_green: u8,
         bg_red: u8,
     ) -> DecodeResult<FullVBar> {
+        // Shellden patch (upstream #2433 and its follow-up): a server can refer to
+        // a cache entry this decoder never stored, and FreeRDP's clear.c keeps
+        // decoding. It reads an empty full V-bar entry as a zero-filled column of
+        // the band height, and an empty short V-bar entry as zero pixels, so the
+        // rebuilt column is the band background.
         match vbar {
+            // A cached column of another height is cut or zero-extended to this
+            // band, as clear.c does, so nothing is drawn outside the band.
             VBar::CacheHit { index } => {
-                let cached = self
+                let mut pixels = self
                     .vbar_cache
                     .get_vbar(*index)
-                    .ok_or_else(|| invalid_field_err!("vbarIndex", "V-bar cache miss on hit"))?;
-                Ok(cached.clone())
+                    .map(|cached| cached.pixels.clone())
+                    .unwrap_or_default();
+                pixels.resize(usize::from(band_height) * 3, 0);
+                Ok(FullVBar { pixels })
             }
             VBar::ShortCacheHit { index, y_on } => {
-                let cached_short = self
-                    .vbar_cache
-                    .get_short_vbar(*index)
-                    .ok_or_else(|| invalid_field_err!("shortVbarIndex", "short V-bar cache miss on hit"))?;
+                let (pixel_count, pixels) = match self.vbar_cache.get_short_vbar(*index) {
+                    Some(cached_short) => (cached_short.pixel_count, cached_short.pixels.clone()),
+                    None => (0, Vec::new()),
+                };
                 // Create a modified short vbar with the y_on from this reference
                 let modified = ShortVBar {
                     y_on: *y_on,
-                    pixel_count: cached_short.pixel_count,
-                    pixels: cached_short.pixels.clone(),
+                    pixel_count,
+                    pixels,
                 };
                 let full = VBarCache::reconstruct_full_vbar(&modified, band_height, bg_blue, bg_green, bg_red);
                 // Store reconstructed full V-bar in cache
@@ -335,7 +346,15 @@ impl ClearCodecDecoder {
                 }
             }
             SubcodecId::NsCodec => {
-                // Not yet implemented; encoder avoids generating NSCodec tiles.
+                // Shellden patch: decoded (nscodec.rs); it stayed black.
+                let bgra = nscodec::decode(sub.bitmap_data, sub.width, sub.height)
+                    .ok_or_else(|| invalid_field_err!("bitmapData", "malformed NSCodec stream"))?;
+                let w = usize::from(sub.width);
+                for (row, line) in bgra.chunks_exact((w * 4).max(1)).enumerate() {
+                    let y = usize::from(sub.y_start) + row;
+                    let at = (y * sw + usize::from(sub.x_start)) * 4;
+                    output[at..at + line.len()].copy_from_slice(line);
+                }
             }
         }
 

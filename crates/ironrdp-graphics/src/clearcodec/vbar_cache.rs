@@ -108,25 +108,27 @@ impl VBarCache {
         bg_green: u8,
         bg_red: u8,
     ) -> FullVBar {
+        // Shellden patch: a short V-bar running past the band is clamped to it,
+        // as FreeRDP's clear.c does, so the column is always the band height.
         let height = usize::from(band_height);
+        let top = usize::from(short_vbar.y_on).min(height);
+        let shown = usize::from(short_vbar.pixel_count)
+            .min(short_vbar.pixels.len() / 3)
+            .min(height - top);
+        let background = [bg_blue, bg_green, bg_red];
         let mut pixels = Vec::with_capacity(height * 3);
 
         // Background above y_on
-        for _ in 0..usize::from(short_vbar.y_on) {
-            pixels.push(bg_blue);
-            pixels.push(bg_green);
-            pixels.push(bg_red);
+        for _ in 0..top {
+            pixels.extend_from_slice(&background);
         }
 
-        // Pixel data from short V-bar
-        pixels.extend_from_slice(&short_vbar.pixels);
+        // Pixel data from short V-bar, up to the band's last row
+        pixels.extend_from_slice(&short_vbar.pixels[..shown * 3]);
 
         // Background below y_on + pixel_count
-        let bottom_start = usize::from(short_vbar.y_on) + usize::from(short_vbar.pixel_count);
-        for _ in bottom_start..height {
-            pixels.push(bg_blue);
-            pixels.push(bg_green);
-            pixels.push(bg_red);
+        for _ in top + shown..height {
+            pixels.extend_from_slice(&background);
         }
 
         FullVBar { pixels }

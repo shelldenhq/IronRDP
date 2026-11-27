@@ -15,6 +15,10 @@ impl FixedCircularBuffer {
     }
 
     pub(crate) fn read_with_offset(&self, offset: usize, length: usize, output: &mut impl io::Write) -> io::Result<()> {
+        // Shellden patch: a distance outside the history is an error, not a panic.
+        if offset == 0 || offset > self.buffer.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "match distance outside the history"));
+        }
         let position = (self.buffer.len() + self.position - offset) % self.buffer.len();
 
         // will take the offset if the destination length is greater than the offset,
