@@ -66,39 +66,18 @@ pub fn decode_rlex(data: &[u8]) -> DecodeResult<RlexData> {
     }
 
     // Compute bit widths
-    let stop_index_bits = if palette_count <= 1 {
-        // Edge case: only 1 palette entry
-        0
-    } else {
-        bit_length(u32::from(palette_count - 1))
-    };
+    // Shellden patch: one bit at least (FreeRDP: LOG2_FLOOR[count - 1] + 1).
+    // A single-color palette still sends the index byte; upstream skipped
+    // it there and every such region (Windows sends many) failed.
+    let stop_index_bits = bit_length(u32::from(palette_count - 1)).max(1);
     let suite_depth_bits = 8u8.saturating_sub(stop_index_bits);
 
     // Decode segments from remaining bytes
     let mut segments = Vec::new();
     let remaining = src.len();
-
-    if stop_index_bits == 0 {
-        // Single palette entry: no stop/suite bits, only run lengths
-        // Each byte is a run length factor for palette[0]
-        decode_single_palette_segments(&mut src, &mut segments)?;
-    } else {
-        decode_multi_palette_segments(remaining, &mut src, stop_index_bits, suite_depth_bits, &mut segments)?;
-    }
+    decode_multi_palette_segments(remaining, &mut src, stop_index_bits, suite_depth_bits, &mut segments)?;
 
     Ok(RlexData { palette, segments })
-}
-
-fn decode_single_palette_segments(src: &mut ReadCursor<'_>, segments: &mut Vec<RlexSegment>) -> DecodeResult<()> {
-    while !src.is_empty() {
-        let run_length = decode_run_length(src)?;
-        segments.push(RlexSegment {
-            start_index: 0,
-            stop_index: 0,
-            run_length,
-        });
-    }
-    Ok(())
 }
 
 fn decode_multi_palette_segments(
@@ -173,6 +152,17 @@ mod tests {
         assert_eq!(bit_length(4), 3);
         assert_eq!(bit_length(7), 3);
         assert_eq!(bit_length(126), 7);
+    }
+
+    #[test]
+    fn decode_rlex_single_color_keeps_the_index_byte() {
+        // One color: the packed byte (1 bit stop index) still precedes
+        // each run, as Windows sends it.
+        let data = [1, 0x10, 0x20, 0x30, 0x00, 63];
+        let rlex = decode_rlex(&data).unwrap();
+        assert_eq!(rlex.segments.len(), 1);
+        assert_eq!(rlex.segments[0].run_length, 63);
+        assert_eq!(rlex.segments[0].stop_index, 0);
     }
 
     #[test]

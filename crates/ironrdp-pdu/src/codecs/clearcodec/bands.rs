@@ -110,7 +110,7 @@ fn decode_single_band<'a>(src: &mut ReadCursor<'a>) -> DecodeResult<Band<'a>> {
     let mut vbars = Vec::with_capacity(column_count);
 
     for _ in 0..column_count {
-        let vbar = decode_vbar(src, height)?;
+        let vbar = decode_vbar(src)?;
         vbars.push(vbar);
     }
 
@@ -126,7 +126,7 @@ fn decode_single_band<'a>(src: &mut ReadCursor<'a>) -> DecodeResult<Band<'a>> {
     })
 }
 
-fn decode_vbar<'a>(src: &mut ReadCursor<'a>, band_height: u16) -> DecodeResult<VBar<'a>> {
+fn decode_vbar<'a>(src: &mut ReadCursor<'a>) -> DecodeResult<VBar<'a>> {
     ensure_size!(ctx: "VBar", in: src, size: 2);
     let first_word = src.read_u16();
 
@@ -145,25 +145,30 @@ fn decode_vbar<'a>(src: &mut ReadCursor<'a>, band_height: u16) -> DecodeResult<V
     }
 
     // Both top bits clear: short V-bar cache miss
-    // Per MS-RDPEGFX 2.2.4.1.1.2.1.1.3 (SHORT_VBAR_CACHE_MISS):
-    //   bits 13:6 = shortVBarYOn (8 bits): row where Short V-Bar begins
-    //   bits 5:0  = shortVBarYOff (6 bits): row where Short V-Bar ends
+    // Per MS-RDPEGFX 2.2.4.1.1.2.1.1.3 (SHORT_VBAR_CACHE_MISS), little-endian:
+    //   bits 7:0  = shortVBarYOn (8 bits): row where Short V-Bar begins
+    //   bits 13:8 = shortVBarYOff (6 bits): row where Short V-Bar ends
     // Pixel count = shortVBarYOff - shortVBarYOn
-    let y_on = u8::try_from(first_word >> 6).expect("top 2 bits are clear, so shifted value fits in u8");
-    let y_off = u8::try_from(first_word & 0x3F).expect("masked to 6 bits, always fits in u8");
+    // Shellden patch: upstream read yOn from bits 13:6 and yOff from 5:0,
+    // refusing (or misplacing) every short V-bar Windows sends; FreeRDP
+    // reads it as above.
+    let [y_on, high] = first_word.to_le_bytes();
+    let y_off = high & 0x3F;
 
     if y_off < y_on {
         return Err(invalid_field_err!("shortVBarCacheMiss", "shortVBarYOff < shortVBarYOn"));
     }
 
-    if u16::from(y_off) > band_height {
+    let pixel_count = y_off - y_on;
+    // Shellden patch: a short V-bar running past its band is clamped when the
+    // column is built (`VBarCache::reconstruct_full_vbar`), as FreeRDP's
+    // clear.c does; like clear.c, only a count above 52 is refused.
+    if u16::from(pixel_count) > MAX_BAND_HEIGHT {
         return Err(invalid_field_err!(
             "shortVBarCacheMiss",
-            "shortVBarYOff exceeds band height"
+            "short V-bar pixel count exceeds 52"
         ));
     }
-
-    let pixel_count = y_off - y_on;
     let pixel_byte_count = usize::from(pixel_count) * 3;
     ensure_size!(ctx: "ShortVBarCacheMiss", in: src, size: pixel_byte_count);
     let pixel_data = src.read_slice(pixel_byte_count);
@@ -184,7 +189,7 @@ mod tests {
         // Bit 15 set, index = 42
         let data = (0x8000u16 | 42).to_le_bytes();
         let mut cursor = ReadCursor::new(&data);
-        let vbar = decode_vbar(&mut cursor, 10).unwrap();
+        let vbar = decode_vbar(&mut cursor).unwrap();
         match vbar {
             VBar::CacheHit { index } => assert_eq!(index, 42),
             _ => panic!("expected CacheHit"),
@@ -198,7 +203,7 @@ mod tests {
         data.extend_from_slice(&(0x4000u16 | 100).to_le_bytes());
         data.push(5); // yOn
         let mut cursor = ReadCursor::new(&data);
-        let vbar = decode_vbar(&mut cursor, 10).unwrap();
+        let vbar = decode_vbar(&mut cursor).unwrap();
         match vbar {
             VBar::ShortCacheHit { index, y_on } => {
                 assert_eq!(index, 100);
@@ -213,13 +218,13 @@ mod tests {
         // Both top bits clear: y_on=2, y_off=5, pixel_count = y_off - y_on = 3
         let y_on: u16 = 2;
         let y_off: u16 = 5;
-        let first_word = (y_on << 6) | y_off;
+        let first_word = (y_off << 8) | y_on;
         let mut data = Vec::new();
         data.extend_from_slice(&first_word.to_le_bytes());
         // 3 pixels * 3 bytes = 9 bytes BGR data
         data.extend_from_slice(&[0xFF, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0xFF]);
         let mut cursor = ReadCursor::new(&data);
-        let vbar = decode_vbar(&mut cursor, 10).unwrap();
+        let vbar = decode_vbar(&mut cursor).unwrap();
         match vbar {
             VBar::ShortCacheMiss(miss) => {
                 assert_eq!(miss.y_on, 2);
