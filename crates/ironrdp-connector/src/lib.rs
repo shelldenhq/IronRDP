@@ -142,6 +142,8 @@ pub struct Config {
     ///
     /// This becomes the `desktop_scale_factor` in the [`TS_UD_CS_CORE`](gcc::ClientCoreOptionalData) structure.
     pub desktop_scale_factor: u32,
+    /// Shellden patch: the desktop's physical size in millimeters (0 = unknown).
+    pub desktop_physical_size: (u32, u32),
     /// TLS + Graphical login (legacy)
     ///
     /// Also called SSL or TLS security protocol.
@@ -226,6 +228,11 @@ pub struct Config {
     pub autologon: bool,
     /// If true, the INFO_NOAUDIOPLAYBACK flag is set in the [`ClientInfoPdu`](ironrdp_pdu::rdp::ClientInfoPdu)
     pub enable_audio_playback: bool,
+    /// Shellden patch: sets INFO_AUDIOCAPTURE (the client offers a microphone).
+    pub enable_audio_capture: bool,
+    /// Shellden patch: sets SUPPORT_DYN_VC_GFX_PROTOCOL (the client speaks the
+    /// Graphics Pipeline, MS-RDPEGFX).
+    pub enable_gfx: bool,
     pub performance_flags: PerformanceFlags,
 
     pub license_cache: Option<Arc<dyn LicenseCache>>,

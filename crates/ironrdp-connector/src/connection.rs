@@ -39,6 +39,9 @@ pub struct ConnectionResult {
     pub activation_factory: ConnectionActivationFactory,
     /// The bulk compression type that was negotiated, if any.
     pub compression_type: Option<rdp::client_info::CompressionType>,
+    /// Shellden: the RDP version the server announced (Server Core Data;
+    /// 0x00080004 = RDP 5 … 0x00080005+ = RDP 10.x).
+    pub server_version: u32,
 }
 
 #[derive(Default, Debug)]
@@ -138,6 +141,8 @@ pub struct ClientConnector {
     pub static_channels: StaticChannelSet,
     /// MCS message channel ID assigned by the server, once negotiated.
     pub message_channel_id: Option<u16>,
+    /// Shellden: the RDP version in the server's core data, once known.
+    pub server_version: u32,
 }
 
 impl ClientConnector {
@@ -148,6 +153,7 @@ impl ClientConnector {
             client_addr,
             static_channels: StaticChannelSet::new(),
             message_channel_id: None,
+            server_version: 0,
         }
     }
 
@@ -358,6 +364,14 @@ impl Sequence for ClientConnector {
 
                 info!(?selected_protocol, ?flags, "Server confirmed connection");
 
+                // Shellden patch: the Graphics Pipeline only where the server
+                // announces it (MS-RDPBCGR 2.2.1.2.1). xrdp leaves the flag out
+                // yet takes the pipeline when offered, with lossy codecs only,
+                // and never falls back to its sharper classic path.
+                if !flags.contains(nego::ResponseFlags::DYNVC_GFX_PROTOCOL_SUPPORTED) {
+                    self.config.enable_gfx = false;
+                }
+
                 if !selected_protocol.intersects(requested_protocol) {
                     return Err(reason_err!(
                         "Initiation",
@@ -433,6 +447,7 @@ impl Sequence for ClientConnector {
                     return Err(general_err!("can't satisfy server security settings"));
                 }
 
+                self.server_version = server_gcc_blocks.core.version.0;
                 self.message_channel_id = server_gcc_blocks
                     .message_channel
                     .as_ref()
@@ -696,6 +711,7 @@ impl Sequence for ClientConnector {
                                 io_channel_id: connection_activation.io_channel_id(),
                                 user_channel_id: connection_activation.user_channel_id(),
                                 message_channel_id: self.message_channel_id,
+                                server_version: self.server_version,
                                 share_id,
                                 static_channels: mem::take(&mut self.static_channels),
                                 desktop_size,
@@ -845,13 +861,18 @@ fn create_gcc_blocks<'a>(
                         early_capability_flags |= ClientEarlyCapabilityFlags::WANT_32_BPP_SESSION;
                     }
 
+                    // Shellden patch: the Graphics Pipeline (decision #43).
+                    if config.enable_gfx {
+                        early_capability_flags |= ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL;
+                    }
+
                     Some(early_capability_flags)
                 },
                 dig_product_id: Some(config.dig_product_id.clone()),
                 connection_type: Some(ConnectionType::Lan),
                 server_selected_protocol: Some(selected_protocol),
-                desktop_physical_width: Some(0),  // 0 per FreeRDP
-                desktop_physical_height: Some(0), // 0 per FreeRDP
+                desktop_physical_width: Some(config.desktop_physical_size.0),
+                desktop_physical_height: Some(config.desktop_physical_size.1),
                 desktop_orientation: if config.desktop_size.width > config.desktop_size.height {
                     Some(MonitorOrientation::Landscape.as_u16())
                 } else {
@@ -917,6 +938,10 @@ fn create_client_info_pdu(config: &Config, client_addr: &SocketAddr) -> rdp::Cli
 
     if let crate::Credentials::SmartCard { .. } = &config.credentials {
         flags |= ClientInfoFlags::PASSWORD_IS_SC_PIN;
+    }
+
+    if config.enable_audio_capture {
+        flags |= ClientInfoFlags::AUDIO_CAPTURE;
     }
 
     if !config.enable_audio_playback {
