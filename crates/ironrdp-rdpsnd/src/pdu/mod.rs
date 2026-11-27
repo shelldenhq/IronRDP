@@ -704,6 +704,16 @@ pub struct WaveInfoPdu {
 impl WaveInfoPdu {
     const NAME: &'static str = "SNDWAVEINFO";
 
+    /// Shellden: a SNDC_WAVE message holding only the WaveInfo PDU (its
+    /// Wave PDU comes as the next message).
+    pub fn alone(payload: &[u8]) -> Option<Self> {
+        let header = ServerAudioOutputPdu::FIXED_PART_SIZE;
+        if payload.first() != Some(&SNDC_WAVE) || payload.len() != header + Self::FIXED_PART_SIZE {
+            return None;
+        }
+        Self::decode(&mut ReadCursor::new(&payload[header..])).ok()
+    }
+
     const FIXED_PART_SIZE: usize =
         2 /* wTimeStamp */
         + 2 /* wFormatNo */

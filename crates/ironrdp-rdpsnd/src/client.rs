@@ -59,6 +59,9 @@ pub struct Rdpsnd {
     handler: Box<dyn RdpsndClientHandler>,
     state: RdpsndState,
     server_format: Option<ServerAudioFormatPdu>,
+    /// Shellden: a WaveInfo PDU whose Wave PDU (the rest of its samples)
+    /// arrives as the next message — the form servers below v8 (xrdp) use.
+    wave_info: Option<pdu::WaveInfoPdu>,
 }
 
 impl Rdpsnd {
@@ -69,6 +72,7 @@ impl Rdpsnd {
             handler,
             state: RdpsndState::Start,
             server_format: None,
+            wave_info: None,
         }
     }
 
@@ -161,6 +165,21 @@ impl SvcProcessor for Rdpsnd {
     }
 
     fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
+        // Shellden: the Wave PDU has no header — 4 padding bytes, then the
+        // samples after the 4 carried by its WaveInfo.
+        if let Some(info) = self.wave_info.take() {
+            let mut data = info.data.to_vec();
+            data.extend_from_slice(payload.get(4..).unwrap_or_default());
+            self.handler
+                .wave(usize::from(info.format_no), u32::from(info.timestamp), data.into());
+            return Ok(self.wave_confirm(info.timestamp, info.block_no)?.into());
+        }
+        if self.state == RdpsndState::Ready {
+            if let Some(info) = pdu::WaveInfoPdu::alone(payload) {
+                self.wave_info = Some(info);
+                return Ok(vec![]);
+            }
+        }
         let pdu = pdu::ServerAudioOutputPdu::decode(&mut ReadCursor::new(payload)).map_err(|e| decode_err!(e))?;
 
         debug!(?pdu, ?self.state);
@@ -191,7 +210,12 @@ impl SvcProcessor for Rdpsnd {
             }
             RdpsndState::Ready => {
                 match pdu {
-                    // TODO: handle WaveInfo for < v8
+                    // Shellden: WaveInfo and Wave in one message.
+                    pdu::ServerAudioOutputPdu::Wave(pdu) => {
+                        self.handler
+                            .wave(usize::from(pdu.format_no), u32::from(pdu.timestamp), pdu.data);
+                        return Ok(self.wave_confirm(pdu.timestamp, pdu.block_no)?.into());
+                    }
                     pdu::ServerAudioOutputPdu::Wave2(pdu) => {
                         let format_no = usize::from(pdu.format_no);
                         let ts = pdu.audio_timestamp;
